@@ -9527,6 +9527,243 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
     }
 }
 
+// kv_rows attention with a shared row list per group of queries: every query sees only its own part of the list, the mask of the other entries is -inf.
+// A tile over the whole list would mostly multiply masked pairs, so each query keeps the entries that its mask leaves visible.
+// One tile holds the q heads of one KV head for that query: C[keys x heads] = K[keys x DK] * Qt[DK x heads], so K rows are converted but not transposed.
+// A masked entry has weight exp(-inf) = 0 in the reference as well, so leaving it out changes no result.
+// A unit is one (stream, KV head) pair; units [u0, u1) are computed.
+static void ggml_compute_forward_flash_attn_ext_tiled_compact(
+        const ggml_compute_params * params,
+        ggml_tensor * dst,
+        int64_t u0, int64_t u1) {
+    const ggml_tensor * q     = dst->src[0];
+    const ggml_tensor * k     = dst->src[1];
+    const ggml_tensor * v     = dst->src[2];
+    const ggml_tensor * mask  = dst->src[3];
+    const ggml_tensor * sinks = dst->src[4];
+    const ggml_tensor * kv_rows   = dst->src[5];
+    const ggml_tensor * bias      = dst->src[6];
+    const ggml_tensor * bias_idxs = dst->src[7];
+
+    GGML_TENSOR_LOCALS(int64_t, neq, q,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbq, q,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nek, k,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbk, k,   nb)
+    GGML_TENSOR_LOCALS(int64_t, nev, v,   ne)
+    GGML_TENSOR_LOCALS(size_t,  nbv, v,   nb)
+    GGML_TENSOR_LOCALS(int64_t, ne,  dst, ne)
+    GGML_TENSOR_LOCALS(size_t,  nb,  dst, nb)
+
+    const int64_t DK = nek0;
+    const int64_t DV = nev0;
+
+    const ggml_type k_type = k->type;
+    const ggml_type v_type = v->type;
+    ggml_to_float_t const k_to_float = ggml_get_type_traits(k_type)->to_float;
+    ggml_to_float_t const v_to_float = ggml_get_type_traits(v_type)->to_float;
+
+    // broadcast factors; the caller checks rk2 == rv2 and rk2 <= Q tile
+    const int64_t rk2 = neq2/nek2;
+    const int64_t rk3 = neq3/nek3;
+    const int64_t rv3 = neq3/nev3;
+    const int64_t n_groups = neq2/rk2;
+    const int     nr = (int) rk2;
+
+    float scale         = 1.0f;
+    float max_bias      = 0.0f;
+    float logit_softcap = 0.0f;
+
+    memcpy(&scale,         (float *) dst->op_params + 0, sizeof(float));
+    memcpy(&max_bias,      (float *) dst->op_params + 1, sizeof(float));
+    memcpy(&logit_softcap, (float *) dst->op_params + 2, sizeof(float));
+
+    if (logit_softcap != 0) {
+        scale /= logit_softcap;
+    }
+
+    const uint32_t n_head      = neq2;
+    const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2(n_head));
+
+    const float m0 = powf(2.0f, -(max_bias       ) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+
+    const int ith = params->ith;
+
+    static constexpr int Q_TILE_SZ  = ggml_fa_tile_config::Q;
+    static constexpr int KV_TILE_SZ = ggml_fa_tile_config::KV;
+    // keys per tile: a multiple of the row unroll of simd_gemm, so that no key falls into its one-row tail
+    static constexpr int KT = KV_TILE_SZ >= 60 ? 60 : KV_TILE_SZ; // 60 = 10 x 6 rows
+
+    const int64_t n_kv_cols = kv_rows ? kv_rows->ne[0] : nek1;
+    const int64_t n_bins    = bias ? bias->ne[0] : 0;
+
+    // same per-thread scratch layout as ggml_compute_forward_flash_attn_ext_tiled
+    float * base   = (float *) params->wdata + ith*(Q_TILE_SZ*DK + 2*Q_TILE_SZ*KV_TILE_SZ + Q_TILE_SZ*DV + KV_TILE_SZ*DV + KV_TILE_SZ*DK + DK + CACHE_LINE_SIZE_F32);
+    float * Qt     = base;                            // [DK][nr]
+    float * KQ     = Qt + Q_TILE_SZ * DK;             // [nr][kt]
+    float * KQt    = KQ + Q_TILE_SZ * KV_TILE_SZ;     // [kt][nr]
+    float * VKQ32  = KQt + Q_TILE_SZ * KV_TILE_SZ;    // [nr][DV]
+    float * V32    = VKQ32 + Q_TILE_SZ * DV;          // [kt][DV]
+    float * K_f32  = V32 + KV_TILE_SZ * DV;           // [kt][DK]
+
+    std::vector<int32_t> idx(n_kv_cols);
+
+    // one mask row serves all heads unless the mask has a head dimension
+    const int n_mask_rows = mask && mask->ne[2] > 1 ? nr : 1;
+
+    for (int64_t u = u0; u < u1; ++u) {
+        const int64_t iq3 = u / n_groups;
+        const int64_t ig  = u % n_groups; // KV head
+        const int64_t ik3 = iq3 / rk3;
+        const int64_t iv3 = iq3 / rv3;
+
+        const int32_t * rows = kv_rows ? (const int32_t *) ((const char *) kv_rows->data + iq3*kv_rows->nb[1]) : nullptr;
+
+        for (int64_t jq = 0; jq < neq1; ++jq) {
+            float S[Q_TILE_SZ];
+            float M[Q_TILE_SZ];
+            float slope[Q_TILE_SZ];
+            const ggml_fp16_t * mp[Q_TILE_SZ];
+            const float       * bias_row[Q_TILE_SZ];
+
+            for (int tq = 0; tq < nr; tq++) {
+                const uint32_t h = (uint32_t) (ig*rk2 + tq);
+                S[tq] = 0.0f;
+                M[tq] = -INFINITY;
+                slope[tq] = (max_bias > 0.0f) ? h < n_head_log2 ? powf(m0, h + 1) : powf(m1, 2*(h - n_head_log2) + 1) : 1.0f;
+                const float * q_row = (const float *) ((const char *) q->data + (jq*nbq1 + h*nbq2 + iq3*nbq3));
+                for (int64_t dk = 0; dk < DK; dk++) {
+                    Qt[dk*nr + tq] = q_row[dk];
+                }
+                mp[tq] = mask ? (const ggml_fp16_t *) ((const char *) mask->data + jq*mask->nb[1] + (h%mask->ne[2])*mask->nb[2] + (iq3%mask->ne[3])*mask->nb[3]) : nullptr;
+                bias_row[tq] = bias ? (const float *) ((const char *) bias->data + (iq3*neq1 + jq)*bias->nb[2] + h*bias->nb[1]) : nullptr;
+            }
+            const int32_t * bins = bias ? (const int32_t *) ((const char *) bias_idxs->data + (iq3*neq1 + jq)*bias_idxs->nb[1]) : nullptr;
+
+            // the entries this query can see: a listed row with a mask other than -inf (0xFC00 as F16) for some head
+            int64_t n = 0;
+            for (int64_t ic = 0; ic < n_kv_cols; ic++) {
+                if (rows && rows[ic] < 0) {
+                    continue;
+                }
+                if (mask) {
+                    bool any = false;
+                    for (int tq = 0; tq < n_mask_rows && !any; tq++) {
+                        any = mp[tq][ic] != (ggml_fp16_t) 0xFC00;
+                    }
+                    if (!any) {
+                        continue;
+                    }
+                }
+                idx[n++] = (int32_t) ic;
+            }
+
+            memset(VKQ32, 0, nr * DV * sizeof(float));
+
+            for (int64_t t0 = 0; t0 < n; t0 += KT) {
+                const int kt = (int) MIN((int64_t) KT, n - t0);
+
+                for (int tk = 0; tk < kt; tk++) {
+                    const int64_t ic  = idx[t0 + tk];
+                    const int64_t ik1 = rows ? rows[ic] : ic;
+                    const char * k_data = (const char *) k->data + ik1*nbk1 + ig*nbk2 + ik3*nbk3;
+                    if (k_type == GGML_TYPE_F16) {
+                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) k_data, K_f32 + tk*DK, DK);
+                    } else if (k_type == GGML_TYPE_F32) {
+                        memcpy(K_f32 + tk*DK, k_data, DK*sizeof(float));
+                    } else {
+                        k_to_float(k_data, K_f32 + tk*DK, DK);
+                    }
+                }
+
+                memset(KQt, 0, kt * nr * sizeof(float));
+                simd_gemm(KQt, K_f32, Qt, kt, (int) DK, nr);
+
+                bool any_row = false;
+                for (int tq = 0; tq < nr; tq++) {
+                    float * kq_row = KQ + tq * kt;
+                    const float sl = slope[tq];
+                    for (int tk = 0; tk < kt; tk++) {
+                        const int64_t ic = idx[t0 + tk];
+                        float m = mp[tq] ? GGML_CPU_FP16_TO_FP32(mp[tq][ic]) : 0.0f;
+                        if (bias) {
+                            GGML_ASSERT(bins[ic] >= 0 && bins[ic] < n_bins);
+                            m += bias_row[tq][bins[ic]];
+                        }
+                        m *= sl;
+                        float x = KQt[tk*nr + tq] * scale;
+                        if (logit_softcap != 0.0f) {
+                            x = logit_softcap * tanhf(x);
+                        }
+                        kq_row[tk] = (m == -INFINITY) ? -INFINITY : x + m;
+                    }
+
+                    float tile_max;
+                    ggml_vec_max_f32(kt, &tile_max, kq_row);
+
+                    if (tile_max == -INFINITY) {
+                        memset(kq_row, 0, kt * sizeof(float));
+                        continue;
+                    }
+                    any_row = true;
+
+                    const float Mold = M[tq];
+                    const float Mnew = fmaxf(Mold, tile_max);
+
+                    if (Mnew > Mold) {
+                        const float ms = expf(Mold - Mnew);
+                        ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
+                        S[tq] *= ms;
+                    }
+                    M[tq] = Mnew;
+
+                    S[tq] += ggml_vec_soft_max_f32(kt, kq_row, kq_row, Mnew);
+                }
+                if (!any_row) {
+                    continue;
+                }
+
+                for (int tk = 0; tk < kt; tk++) {
+                    const int64_t ic  = idx[t0 + tk];
+                    const int64_t iv1 = rows ? rows[ic] : ic;
+                    const char * v_data = (const char *) v->data + iv1*nbv1 + ig*nbv2 + iv3*nbv3;
+                    if (v_type == GGML_TYPE_F16) {
+                        ggml_cpu_fp16_to_fp32((const ggml_fp16_t *) v_data, V32 + tk * DV, DV);
+                    } else if (v_type == GGML_TYPE_F32) {
+                        memcpy(V32 + tk * DV, v_data, DV * sizeof(float));
+                    } else {
+                        v_to_float(v_data, V32 + tk * DV, DV);
+                    }
+                }
+                simd_gemm(VKQ32, KQ, V32, nr, kt, (int) DV);
+            }
+
+            for (int tq = 0; tq < nr; tq++) {
+                const int64_t h = ig*rk2 + tq;
+                if (sinks) {
+                    const float s = ((const float *) sinks->data)[h];
+                    float ms = 1.0f;
+                    float vs = 1.0f;
+                    if (s > M[tq]) {
+                        ms = expf(M[tq] - s);
+                        ggml_vec_scale_f32(DV, VKQ32 + tq * DV, ms);
+                    } else {
+                        vs = expf(s - M[tq]);
+                    }
+                    S[tq] = S[tq] * ms + vs;
+                }
+
+                // V /= S
+                const float S_inv = S[tq] == 0.0f ? 0.0f : 1.0f / S[tq];
+                ggml_vec_scale_f32(DV, VKQ32 + tq * DV, S_inv);
+
+                // permute(0, 2, 1, 3)
+                memcpy((char *) dst->data + (iq3*ne2*ne1 + h + jq*ne1)*nb1, VKQ32 + tq * DV, nb1);
+            }
+        }
+    }
+}
+
 // Reduction function: combines partial results across KV chunks
 // Partials layout in wdata: [n_q_heads][n_chunks][2 + DV]
 static void ggml_flash_attn_ext_reduce_partials(
@@ -9686,6 +9923,28 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         ggml_barrier(params->threadpool);
         ggml_flash_attn_ext_reduce_partials(params, dst, nth, chunk_size);
     } else {
+
+        // few queries per stream (kv_rows attention): per-query tiles over the q heads that share a KV head
+        // GGML_FA_GROUPED=0 disables this path; any value above 0 uses it whenever the shapes allow, also with fewer units than threads
+        {
+            static const int fa_grouped = [] { const char * e = getenv("GGML_FA_GROUPED"); return e ? atoi(e) : -1; }();
+            const int64_t n_units = nek2 > 0 && neq2 % nek2 == 0 ? neq3*nek2 : 0;
+            const bool can_group = !use_ref && n_units > 0 && q->type == GGML_TYPE_F32 &&
+                (k->type == GGML_TYPE_F32 || k->type == GGML_TYPE_F16 || ggml_get_type_traits(k->type)->to_float != nullptr) &&
+                (v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16 || ggml_get_type_traits(v->type)->to_float != nullptr) &&
+                nek2 == nev2 && neq3 % nek3 == 0 && neq3 % nev3 == 0 &&
+                neq1 < (int64_t) ggml_fa_tile_config::Q && (neq2/nek2)*neq1 >= 8 && neq2/nek2 <= (int64_t) ggml_fa_tile_config::Q;
+            if (can_group && fa_grouped != 0 && (fa_grouped > 0 || n_units >= nth)) {
+                if (ith == 0) {
+                    ggml_threadpool_chunk_set(params->threadpool, nth);
+                }
+                ggml_barrier(params->threadpool);
+                for (int64_t u = ith; u < n_units; u = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+                    ggml_compute_forward_flash_attn_ext_tiled_compact(params, dst, u, u + 1);
+                }
+                return;
+            }
+        }
 
         // total rows in q
         const int64_t nr = neq1*neq2*neq3;
