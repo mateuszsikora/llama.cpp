@@ -11322,6 +11322,83 @@ void ggml_compute_forward_solve_tri(const struct ggml_compute_params * params, s
 }
 
 // ggml_compute_forward_gated_delta_net
+
+// one token: decay of the state, delta rule update and output
+// state is stored transposed: s_out[j*S_v + i] = S[i][j]
+static void ggml_gated_delta_net_token(float * s_out, int64_t S_v, const float * q_d, const float * k_d, const float * v_d, const float * g_d,
+                                       bool kda, float beta_val, float scale, float * delta, float * attn_data) {
+    if (kda) {
+        // precompute exp(g) into delta scratch (reused below)
+        for (int64_t i = 0; i < S_v; ++i) {
+            delta[i] = expf(g_d[i]);
+        }
+        // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
+        for (int64_t j = 0; j < S_v; ++j) {
+            ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
+        }
+    } else {
+        ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
+    }
+
+    // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
+    for (int64_t j = 0; j < S_v; ++j) {
+        float sum = 0.0f;
+        ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
+        delta[j] = (v_d[j] - sum) * beta_val;
+    }
+
+    // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
+    for (int64_t j = 0; j < S_v; ++j) {
+        ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
+    }
+
+    // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
+    for (int64_t j = 0; j < S_v; ++j) {
+        float sum = 0.0f;
+        ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
+        attn_data[j] = sum * scale;
+    }
+}
+
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+// the same for a scalar gate, with the steps of one state row fused into 2 passes while the row is in L1
+// the decay is applied to the dot product in place of the row, so the results are not bit-identical to the code above
+static void ggml_gated_delta_net_token_rows(float * s_out, int64_t S_v, const float * q_d, const float * k_d, const float * v_d,
+                                            float decay, float beta_val, float scale, float * attn_data) {
+    const int np = (S_v & ~(GGML_F32_STEP - 1));
+
+    const GGML_F32_VEC vdecay = GGML_F32_VEC_SET1(decay);
+
+    for (int64_t j = 0; j < S_v; ++j) {
+        float * row = &s_out[j * S_v];
+
+        float sum = 0.0f;
+        ggml_vec_dot_f32(S_v, &sum, 0, row, 0, k_d, 0, 1);
+        const float delta = (v_d[j] - decay * sum) * beta_val;
+
+        // row = row * decay + k * delta, attn = dot(row, q)
+        const GGML_F32_VEC vdelta = GGML_F32_VEC_SET1(delta);
+        GGML_F32_VEC acc[GGML_F32_ARR] = { GGML_F32_VEC_ZERO };
+        for (int i = 0; i < np; i += GGML_F32_STEP) {
+            for (int a = 0; a < GGML_F32_ARR; a++) {
+                const int o = i + a * GGML_F32_EPR;
+                GGML_F32_VEC r = GGML_F32_VEC_MUL(GGML_F32_VEC_LOAD(row + o), vdecay);
+                r = GGML_F32_VEC_FMA(r, GGML_F32_VEC_LOAD(k_d + o), vdelta);
+                GGML_F32_VEC_STORE(row + o, r);
+                acc[a] = GGML_F32_VEC_FMA(acc[a], r, GGML_F32_VEC_LOAD(q_d + o));
+            }
+        }
+        ggml_float out = 0.0;
+        GGML_F32_VEC_REDUCE(out, acc);
+        for (int64_t i = np; i < S_v; ++i) {
+            row[i] = row[i] * decay + k_d[i] * delta;
+            out += row[i] * q_d[i];
+        }
+        attn_data[j] = (float) out * scale;
+    }
+}
+#endif
+
 // T: type of q, k and v
 template <typename T>
 static void ggml_compute_forward_gated_delta_net_one_chunk(
@@ -11504,36 +11581,13 @@ static void ggml_compute_forward_gated_delta_net_one_chunk(
             // state is stored transposed: s_out[j*S_v + i] = S[i][j]
             // so row j of s_out = column j of S (contiguous access)
 
-            if (kda) {
-                // precompute exp(g) into delta scratch (reused below)
-                for (int64_t i = 0; i < S_v; ++i) {
-                    delta[i] = expf(g_d[i]);
-                }
-                // S[i][:] *= exp(g[i]) => for each row j of M: M[j][i] *= exp(g[i])
-                for (int64_t j = 0; j < S_v; ++j) {
-                    ggml_vec_mul_f32(S_v, &s_out[j * S_v], &s_out[j * S_v], delta);
-                }
-            } else {
-                ggml_vec_scale_f32(S_v * S_v, s_out, expf(g_d[0]));
-            }
-
-            // delta[j] = sum_i S[i][j] * k[i] = dot(row j of M, k)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, k_d, 0, 1);
-                delta[j] = (v_d[j] - sum) * beta_val;
-            }
-
-            // outer product: S[i][j] += k[i] * delta[j] => M[j][i] += delta[j] * k[i]
-            for (int64_t j = 0; j < S_v; ++j) {
-                ggml_vec_mad_f32(S_v, &s_out[j * S_v], k_d, delta[j]);
-            }
-
-            // attn_out[j] = sum_i S[i][j] * q[i] = dot(row j of M, q)
-            for (int64_t j = 0; j < S_v; ++j) {
-                float sum = 0.0f;
-                ggml_vec_dot_f32(S_v, &sum, 0, &s_out[j * S_v], 0, q_d, 0, 1);
-                attn_data[j] = sum * scale;
+#if defined(GGML_SIMD) && !defined(__ARM_FEATURE_SVE) && !defined(__riscv_v)
+            if (!params->use_ref && !kda) {
+                ggml_gated_delta_net_token_rows(s_out, S_v, q_d, k_d, v_d, expf(g_d[0]), beta_val, scale, attn_data);
+            } else
+#endif
+            {
+                ggml_gated_delta_net_token(s_out, S_v, q_d, k_d, v_d, g_d, kda, beta_val, scale, delta, attn_data);
             }
 
             attn_data += S_v * H; // advance to next token
