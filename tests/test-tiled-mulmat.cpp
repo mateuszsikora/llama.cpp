@@ -380,21 +380,32 @@ static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
     return (bufts && *bufts) ? *bufts : NULL;
 }
 
-// MUL_MAT with the weights in the CPU_REPACK buffer, compared with the vec-only reference on the same weights in a normal buffer.
+// MUL_MAT (n_experts = 0) or MUL_MAT_ID with the weights in the CPU_REPACK buffer, compared with the vec-only reference on the same weights in a normal buffer.
 // Skipped when the CPU has no repack kernel for the type.
-static void test_repack(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+// MUL_MAT_ID: src0 [N, K, n_experts], src1 [N, 1, M], ids [n_used, M], dst [K, n_used, M]
+static void test_repack(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type, int64_t n_experts = 0, int64_t n_used = 0) {
     srand(0xBEEF);
+
+    const bool    mmid   = n_experts > 0;
+    const int64_t n_mats = mmid ? n_experts : 1;
+    const int64_t n_dst  = M * K * (mmid ? n_used : 1);
 
     struct ggml_init_params ip = { 16*1024*1024, nullptr, true };
     struct ggml_context * ctx = ggml_init(ip);
 
-    struct ggml_tensor * src1     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, M);
-    struct ggml_tensor * src0_std = ggml_new_tensor_2d(ctx, quant_type,    N, K);
-    struct ggml_tensor * src0_rep = ggml_new_tensor_2d(ctx, quant_type,    N, K);
-    struct ggml_tensor * dst_std  = ggml_mul_mat(ctx, src0_std, src1);
-    struct ggml_tensor * dst_rep  = ggml_mul_mat(ctx, src0_rep, src1);
+    struct ggml_tensor * src1     = mmid ? ggml_new_tensor_3d(ctx, GGML_TYPE_F32, N, 1, M) : ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, M);
+    struct ggml_tensor * src0_std = ggml_new_tensor_3d(ctx, quant_type, N, K, n_mats);
+    struct ggml_tensor * src0_rep = ggml_new_tensor_3d(ctx, quant_type, N, K, n_mats);
+    struct ggml_tensor * ids      = mmid ? ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_used, M) : NULL;
+    struct ggml_tensor * dst_std  = mmid ? ggml_mul_mat_id(ctx, src0_std, src1, ids) : ggml_mul_mat(ctx, src0_std, src1);
+    struct ggml_tensor * dst_rep  = mmid ? ggml_mul_mat_id(ctx, src0_rep, src1, ids) : ggml_mul_mat(ctx, src0_rep, src1);
+    // an F32 mul_mat runs first in each graph, so that the tested op starts with the chunk counter that it left
+    struct ggml_tensor * pre_a    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 256);
+    struct ggml_tensor * pre_b    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 16);
     struct ggml_cgraph * gf_std   = ggml_new_graph(ctx);
     struct ggml_cgraph * gf_rep   = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf_std, ggml_mul_mat(ctx, pre_a, pre_b));
+    ggml_build_forward_expand(gf_rep, ggml_mul_mat(ctx, pre_a, pre_b));
     ggml_build_forward_expand(gf_std, dst_std);
     ggml_build_forward_expand(gf_rep, dst_rep);
 
@@ -414,13 +425,29 @@ static void test_repack(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
 
     float * src1_data = gen_rand_f32(M * N);
-    float * src0_data = gen_rand_f32(N * K);
+    float * src0_data = gen_rand_f32(N * K * n_mats);
     fill_tensor(src1,     src1_data, M, N, GGML_TYPE_F32);
-    fill_tensor(src0_std, src0_data, K, N, quant_type);
-    fill_tensor(src0_rep, src0_data, K, N, quant_type);
+    fill_tensor(src0_std, src0_data, K * n_mats, N, quant_type);
+    fill_tensor(src0_rep, src0_data, K * n_mats, N, quant_type);
+    ggml_backend_tensor_memset(pre_a, 0, 0, ggml_nbytes(pre_a));
+    ggml_backend_tensor_memset(pre_b, 0, 0, ggml_nbytes(pre_b));
+    if (mmid) {
+        // uneven routing, so that the experts get row counts with every remainder; a few slots are unused (-1)
+        // the experts of one src1 row are distinct
+        GGML_ASSERT(n_used <= n_experts);
+        int32_t * ids_data = (int32_t *) malloc(n_used * M * sizeof(int32_t));
+        for (int64_t t = 0; t < M; t++) {
+            const int first = rand() % 3 ? 0 : rand() % (int) n_experts;
+            for (int64_t e = 0; e < n_used; e++) {
+                ids_data[t * n_used + e] = rand() % 16 ? (int32_t) ((first + e) % n_experts) : -1;
+            }
+        }
+        ggml_backend_tensor_set(ids, ids_data, 0, ggml_nbytes(ids));
+        free(ids_data);
+    }
 
-    float * out_std = (float *) malloc(M * K * sizeof(float));
-    float * out_rep = (float *) malloc(M * K * sizeof(float));
+    float * out_std = (float *) malloc(n_dst * sizeof(float));
+    float * out_rep = (float *) malloc(n_dst * sizeof(float));
     cpu_set_use_ref(backend, true);
     ggml_backend_graph_compute(backend, gf_std);
     ggml_backend_tensor_get(dst_std, out_std, 0, ggml_nbytes(dst_std));
@@ -429,15 +456,15 @@ static void test_repack(ggml_backend_t backend, int64_t M, int64_t N, int64_t K,
     ggml_backend_tensor_get(dst_rep, out_rep, 0, ggml_nbytes(dst_rep));
 
     float max_err, rms_err, scale = 0.0f;
-    compare_f32(out_std, out_rep, M * K, &max_err, &rms_err);
-    for (int64_t i = 0; i < M * K; ++i) {
+    compare_f32(out_std, out_rep, n_dst, &max_err, &rms_err);
+    for (int64_t i = 0; i < n_dst; ++i) {
         scale = fmaxf(scale, fabsf(out_std[i]));
     }
     // a NaN in the output shows up in rms_err only
     const bool ok = max_err <= 1e-4f * scale + 1e-6f && rms_err <= max_err;
 
-    printf("TEST repack %lldx%lld * %lldx%lld (%s): %s (max_err: %g, rms: %g, scale: %g)\n",
-           (long long)M, (long long)N, (long long)K, (long long)N, ggml_type_name(quant_type), ok ? "PASS" : "FAIL", max_err, rms_err, scale);
+    printf("TEST repack %s %lldx%lld * %lldx%lldx%lld (%s): %s (max_err: %g, rms: %g, scale: %g)\n", mmid ? "mul_mat_id" : "mul_mat",
+           (long long)M, (long long)N, (long long)K, (long long)N, (long long)n_mats, ggml_type_name(quant_type), ok ? "PASS" : "FAIL", max_err, rms_err, scale);
     n_failed += ok ? 0 : 1;
 
     ggml_backend_buffer_free(buf);
@@ -769,6 +796,17 @@ int main(int argc, char ** argv) {
         test_repack(backend, M,  256,  8, GGML_TYPE_Q4_K);
         test_repack(backend, M, 1024, 520, GGML_TYPE_Q4_K); // a chunk has more than one group of 8 rows
     }
+    // MUL_MAT_ID: 1 and several used experts, and several src0 chunks per expert in the last two
+    const int repack_threads[] = { 1, 3, 8 };
+    for (int n_threads : repack_threads) {
+        cpu_set_n_threads(backend, n_threads);
+        test_repack(backend,  1,  512,  40, GGML_TYPE_Q4_K, 4, 1);
+        test_repack(backend,  1,  512,  40, GGML_TYPE_Q4_K, 4, 3);
+        test_repack(backend, 37,  256,   8, GGML_TYPE_Q4_K, 6, 2);
+        test_repack(backend, 19,  768, 136, GGML_TYPE_Q4_K, 5, 4);
+        test_repack(backend, 48, 2048, 512, GGML_TYPE_Q4_K, 8, 4);
+    }
+    cpu_set_n_threads(backend, 8);
 
     if (run_fuzz) {
         printf("Running fuzz tests.\n");

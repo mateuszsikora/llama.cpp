@@ -2352,6 +2352,37 @@ void ggml_gemm_q4_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
 #endif
 }
 
+void ggml_pack_q8_K_4x4(const block_q8_K * const src[4], block_q8_Kx4 * GGML_RESTRICT dst, int64_t nb) {
+#if defined(__SSE2__)
+    for (int64_t b = 0; b < nb; b++) {
+        for (int r = 0; r < 4; r++) {
+            dst[b].d[r] = src[r][b].d;
+            for (int g = 0; g < 4; g++) {
+                memcpy(dst[b].bsums + g * 16 + r * 4, src[r][b].bsums + g * 4, 4 * sizeof(int16_t));
+            }
+        }
+        // interleave the quants in groups of 4: a 4x4 transpose of 32-bit elements
+        for (int j = 0; j < QK_K; j += 16) {
+            const __m128i r0 = _mm_loadu_si128((const __m128i *) (src[0][b].qs + j));
+            const __m128i r1 = _mm_loadu_si128((const __m128i *) (src[1][b].qs + j));
+            const __m128i r2 = _mm_loadu_si128((const __m128i *) (src[2][b].qs + j));
+            const __m128i r3 = _mm_loadu_si128((const __m128i *) (src[3][b].qs + j));
+            const __m128i t0 = _mm_unpacklo_epi32(r0, r1);
+            const __m128i t1 = _mm_unpackhi_epi32(r0, r1);
+            const __m128i t2 = _mm_unpacklo_epi32(r2, r3);
+            const __m128i t3 = _mm_unpackhi_epi32(r2, r3);
+            __m128i * out = (__m128i *) (dst[b].qs + j * 4);
+            _mm_storeu_si128(out + 0, _mm_unpacklo_epi64(t0, t2));
+            _mm_storeu_si128(out + 1, _mm_unpackhi_epi64(t0, t2));
+            _mm_storeu_si128(out + 2, _mm_unpacklo_epi64(t1, t3));
+            _mm_storeu_si128(out + 3, _mm_unpackhi_epi64(t1, t3));
+        }
+    }
+#else
+    ggml_pack_q8_K_4x4_generic(src, dst, nb);
+#endif
+}
+
 #if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__)
 // Output tile of 4*nrp rows x 8 columns. The weights of each 64-k step are unpacked once and reused by all rows.
 // vshufps leaves the columns in order 0,1,4,5,2,3,6,7. This permutation is its own inverse, so perm is used for both the column data and the stores.
