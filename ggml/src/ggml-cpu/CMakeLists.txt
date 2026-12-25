@@ -283,6 +283,8 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         list(APPEND GGML_CPU_SOURCES
             ggml-cpu/arch/x86/quants.c
             ggml-cpu/arch/x86/repack.cpp
+            ggml-cpu/arch/x86/gemm-avx1.c
+            ggml-cpu/arch/x86/gemm-avx1.h
             )
 
         if (MSVC)

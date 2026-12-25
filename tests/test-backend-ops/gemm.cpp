@@ -1187,6 +1187,18 @@ void add_eval_cases_gemm(std::vector<std::unique_ptr<test_case>> & test_cases) {
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q8_0, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP4, GGML_TYPE_F32, 2880, 32, 2880, {1, 1}, {1, 1}));
 
+    // q8_0 and bf16 src0 with F32 src1: sizes around the block and tail limits of the x86 AVX f32 GEMM
+    for (ggml_type type_a : {GGML_TYPE_Q8_0, GGML_TYPE_BF16}) {
+        for (int n : {1, 2, 3, 5, 8, 9, 133}) {
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32,  17, n,  160, {1, 1}, {1, 1}));
+            test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 300, n, 4128, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 129, 5, 32, {1, 1}, {2, 3}));
+        // several row blocks, column blocks and k blocks in one chunk
+        test_cases.emplace_back(new test_mul_mat(type_a, GGML_TYPE_F32, 5200, 300, 2048, {1, 1}, {1, 1}));
+    }
+    test_cases.emplace_back(new test_mul_mat(GGML_TYPE_BF16, GGML_TYPE_F32, 7, 2, 2051, {1, 1}, {1, 1}));
+
 
     // m == 1, with n on both sides of MMVF_MAX_BATCH_SIZE (8): mmvf below, operand swap above
     for (int64_t n : {1, 7, 8, 9, 16, 127, 128, 511, 512}) {

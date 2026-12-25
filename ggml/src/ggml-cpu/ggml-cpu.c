@@ -16,6 +16,10 @@
 #include "common.h"
 #include "tiled/tiled.h"
 
+#if defined(__x86_64__) || defined(__i386__) || defined(_M_IX86) || defined(_M_X64)
+#include "arch/x86/gemm-avx1.h"
+#endif
+
 #if defined(_MSC_VER) || defined(__MINGW32__)
 #include <malloc.h> // using malloc.h with MSC/MINGW
 #elif !defined(__FreeBSD__) && !defined(__NetBSD__) && !defined(__OpenBSD__)
@@ -1358,6 +1362,102 @@ static void ggml_compute_forward_mul_mat_scale(
     }
 }
 
+#if defined(GGML_AVX1_GEMM)
+static bool ggml_cpu_avx1_gemm = true;  // initialized once in ggml_cpu_init(), read-only afterwards
+
+// q8_0 or bf16 src0 with F32 src1 and dst: f32 kernels of arch/x86/gemm-avx1.c, src1 is not quantized
+// returns true if the op was computed here, false to fall through to the stock path
+static bool ggml_compute_forward_mul_mat_avx1(
+        const struct ggml_compute_params * params,
+              struct ggml_tensor * dst) {
+
+    const struct ggml_tensor * src0 = dst->src[0];
+    const struct ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (params->use_ref || !ggml_cpu_avx1_gemm) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_Q8_0 && src0->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (ne02 != 1 || ne03 != 1) {
+        return false;
+    }
+    // all columns of src1 and of dst must have one stride
+    if (ne12 > 1 && (nb12 != nb11*ne11 || nb2 != nb1*ne1)) {
+        return false;
+    }
+    if (ne13 > 1 && (nb13 != nb12*ne12 || nb3 != nb2*ne2)) {
+        return false;
+    }
+
+    const int64_t ncol = ne11*ne12*ne13;
+
+    if (src0->type == GGML_TYPE_BF16 && ncol < 3) {
+        // 1 or 2 columns: one pass over the weights for each column, in chunks of rows of at most 256 KiB
+        int64_t chunk_rows = ((ne01 + 4*nth - 1) / (4*nth) + 3) / 4 * 4;
+        chunk_rows = MIN(chunk_rows, (int64_t) (262144 / nb01) / 4 * 4);
+        chunk_rows = MAX(chunk_rows, 4);
+        const int64_t nchunk = (ne01 + chunk_rows - 1) / chunk_rows;
+
+        if (ith == 0) {
+            ggml_threadpool_chunk_set(params->threadpool, 0);
+        }
+
+        ggml_barrier(params->threadpool);
+
+        for (int64_t chunk = ggml_threadpool_chunk_add(params->threadpool, 1); chunk < nchunk*ncol; chunk = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+            const int64_t col  = chunk / nchunk;
+            const int64_t row0 = (chunk % nchunk) * chunk_rows;
+            ggml_avx1_gemv_bf16(ne00, row0, MIN(row0 + chunk_rows, ne01), (const char *) src0->data, nb01,
+                                (const float *) ((const char *) src1->data + col*nb11),
+                                (float *) ((char *) dst->data + col*nb1));
+        }
+        return true;
+    }
+
+    if (ne00 % 32 != 0 || ncol < (src0->type == GGML_TYPE_Q8_0 ? 8 : 3)) {
+        return false;
+    }
+
+    // chunks of rows x columns, at least 4 chunks per thread when the op is large enough
+    const int64_t chunk_rows = ne01 >= 128*4*nth ? 128 : ne01 >= 1024 ? 64 : 32;
+    const int64_t nchunk0    = (ne01 + chunk_rows - 1) / chunk_rows;
+
+    int64_t chunk_cols = ncol;
+    while (nchunk0 * ((ncol + chunk_cols - 1) / chunk_cols) < 4*nth && chunk_cols >= 32) {
+        chunk_cols = (chunk_cols/2 + 3) / 4 * 4;
+    }
+    const int64_t nchunk1 = (ncol + chunk_cols - 1) / chunk_cols;
+
+    GGML_ASSERT(params->wsize >= nth*ggml_avx1_gemm_work_size());
+    void * work = (char *) params->wdata + ith*ggml_avx1_gemm_work_size();
+
+    if (ith == 0) {
+        ggml_threadpool_chunk_set(params->threadpool, 0);
+    }
+
+    ggml_barrier(params->threadpool);
+
+    for (int64_t chunk = ggml_threadpool_chunk_add(params->threadpool, 1); chunk < nchunk0*nchunk1; chunk = ggml_threadpool_chunk_add(params->threadpool, 1)) {
+        const int64_t row0 = (chunk / nchunk1) * chunk_rows;
+        const int64_t col0 = (chunk % nchunk1) * chunk_cols;
+        ggml_avx1_gemm(src0->type, ne00, row0, MIN(row0 + chunk_rows, ne01), (const char *) src0->data, nb01,
+                       (const char *) src1->data + col0*nb11, nb11, MIN(chunk_cols, ncol - col0),
+                       (char *) dst->data + col0*nb1, nb1, work);
+    }
+    return true;
+}
+#endif
+
 void ggml_compute_forward_mul_mat(
         const struct ggml_compute_params * params,
               struct ggml_tensor * dst) {
@@ -1408,6 +1508,13 @@ void ggml_compute_forward_mul_mat(
 
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
+
+#if defined(GGML_AVX1_GEMM)
+    if (ggml_compute_forward_mul_mat_avx1(params, dst)) {
+        ggml_compute_forward_mul_mat_scale(params, dst);
+        return;
+    }
+#endif
 
     // TODO: extract to "extra_op"
 #if GGML_USE_LLAMAFILE
@@ -3090,6 +3197,11 @@ struct ggml_cplan ggml_graph_plan(
                         // Workspace for tiled (see tiled.h)
                         cur = GGML_PAD(cur, 64);
                         cur += ggml_tiled_wdata_size(n_tasks, node);
+#if defined(GGML_AVX1_GEMM)
+                        if (node->src[0]->type == GGML_TYPE_Q8_0 || node->src[0]->type == GGML_TYPE_BF16) {
+                            cur = MAX(cur, n_tasks*ggml_avx1_gemm_work_size());
+                        }
+#endif
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
@@ -4137,6 +4249,13 @@ void ggml_cpu_init(void) {
             const char * env = getenv("GGML_CPU_DISABLE_FUSION");
             ggml_cpu_disable_fusion = (env != NULL && atoi(env) == 1);
         }
+
+#if defined(GGML_AVX1_GEMM)
+        {
+            const char * env = getenv("GGML_CPU_AVX1_GEMM");
+            ggml_cpu_avx1_gemm = (env == NULL || atoi(env) != 0);
+        }
+#endif
 
         is_first_call = false;
     }
