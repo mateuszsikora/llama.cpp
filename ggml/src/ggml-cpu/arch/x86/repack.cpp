@@ -511,6 +511,68 @@ void ggml_quantize_mat_q8_K_4x8(const float * GGML_RESTRICT x, void * GGML_RESTR
 #endif
 }
 
+void ggml_quantize_mat_q8_K_4x4(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k) {
+#if defined(__AVX__) && !defined(__AVX2__)
+    assert(QK_K == 256);
+    assert(k % QK_K == 0);
+    const int64_t nb = k / QK_K;
+
+    block_q8_Kx4 * GGML_RESTRICT y = (block_q8_Kx4 *) vy;
+
+    for (int64_t i = 0; i < nb; i++) {
+        for (int row = 0; row < 4; row++) {
+            const float * src = x + row * k + i * QK_K;
+
+            __m256 max_vec = _mm256_loadu_ps(src);
+            __m256 min_vec = max_vec;
+            for (int j = 8; j < QK_K; j += 8) {
+                const __m256 v = _mm256_loadu_ps(src + j);
+                max_vec = _mm256_max_ps(max_vec, v);
+                min_vec = _mm256_min_ps(min_vec, v);
+            }
+            float max_tmp[8];
+            float min_tmp[8];
+            _mm256_storeu_ps(max_tmp, max_vec);
+            _mm256_storeu_ps(min_tmp, min_vec);
+            float hi = max_tmp[0];
+            float lo = min_tmp[0];
+            for (int j = 1; j < 8; j++) {
+                hi = MAX(hi, max_tmp[j]);
+                lo = MIN(lo, min_tmp[j]);
+            }
+
+            // value with the largest magnitude
+            const float max = hi > -lo ? hi : lo;
+
+            const float iscale = max != 0.0f ? -127.f / max : 0.0f;
+            y[i].d[row] = max != 0.0f ? 1 / iscale : 0.0f;
+
+            const __m256 iscale_vec = _mm256_set1_ps(iscale);
+            for (int j = 0; j < QK_K / 16; j++) {
+                const __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(iscale_vec, _mm256_loadu_ps(src + j * 16)));
+                const __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(iscale_vec, _mm256_loadu_ps(src + j * 16 + 8)));
+                const __m128i w0 = _mm_packs_epi32(_mm256_castsi256_si128(i0), _mm256_extractf128_si256(i0, 1));
+                const __m128i w1 = _mm_packs_epi32(_mm256_castsi256_si128(i1), _mm256_extractf128_si256(i1, 1));
+
+                // the 4 rows are interleaved in groups of 4 quants
+                int8_t q[16];
+                _mm_storeu_si128((__m128i *) q, _mm_packs_epi16(w0, w1));
+                for (int c = 0; c < 4; c++) {
+                    memcpy(y[i].qs + j * 64 + c * 16 + row * 4, q + c * 4, 4);
+                }
+
+                __m128i sum = _mm_madd_epi16(_mm_add_epi16(w0, w1), _mm_set1_epi16(1));
+                sum = _mm_hadd_epi32(sum, sum);
+                sum = _mm_hadd_epi32(sum, sum);
+                y[i].bsums[(j / 4) * 16 + row * 4 + j % 4] = (int16_t) _mm_cvtsi128_si32(sum);
+            }
+        }
+    }
+#else
+    ggml_quantize_mat_q8_K_4x4_generic(x, vy, k);
+#endif
+}
+
 //
 // GEMV/GEMM templates
 //
@@ -2039,9 +2101,9 @@ void ggml_gemm_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
     ggml_gemm_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
 }
 
-#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__)
+#if (defined(__AVX__) && !defined(__AVX2__)) || (defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__))
 // 12 bytes of one sub block -> 8 scales in the low 64 bits, 8 mins in the high 64 bits (one byte per column)
-static inline __m128i q4_K_8x8_unpack_scales_mins(const uint8_t * src) {
+static inline __m128i q4_K_unpack_scales_mins(const uint8_t * src) {
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
@@ -2055,7 +2117,242 @@ static inline __m128i q4_K_8x8_unpack_scales_mins(const uint8_t * src) {
     utmp[0] &= kmask1;
     return _mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]);
 }
+#endif
 
+#if defined(__AVX__) && !defined(__AVX2__)
+// q4_K 8x4 kernels for AVX without AVX2: integer steps use 128-bit registers (4 columns), float steps use 256-bit registers (8 columns)
+
+// 4 quants of one activation row in all 4 columns of a register (vbroadcastss; gcc makes vmovd + vpshufd from memcpy + _mm_set1_epi32)
+static inline __m128i q4_K_8x4_load_quants(const int8_t * src) {
+    return _mm_castps_si128(_mm_broadcast_ss((const float *) (const void *) src));
+}
+
+static inline __m256 q4_K_8x4_to_float(__m128i lo, __m128i hi) {
+    return _mm256_cvtepi32_ps(_mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1));
+}
+#endif
+
+void ggml_gemv_q4_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX__) && !defined(__AVX2__)
+    const int qk = QK_K;
+    const int nb = n / qk;
+
+    assert (n % qk == 0);
+    assert (nc % 8 == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+
+    const block_q8_K * a_ptr = (const block_q8_K *) vy;
+    for (int x = 0; x < nc / 8; x++) {
+        const block_q4_Kx8 * b_ptr = (const block_q4_Kx8 *) vx + (x * nb);
+
+        __m256 acc = _mm256_setzero_ps();
+
+        for (int l = 0; l < nb; l++) {
+            const block_q4_Kx8 * b = b_ptr + l;
+            const block_q8_K   * a = a_ptr + l;
+
+            // suffix 0 is columns 0-3, suffix 1 is columns 4-7
+            __m128i sum_0  = _mm_setzero_si128();
+            __m128i sum_1  = _mm_setzero_si128();
+            __m128i mins_0 = _mm_setzero_si128();
+            __m128i mins_1 = _mm_setzero_si128();
+
+            // sb is a pair of sub blocks: 32 bytes of weights per column, low nibbles are the first sub block
+            for (int sb = 0; sb < 4; sb++) {
+                const uint8_t * w = b->qs + sb * 256;
+                const int8_t  * q = a->qs + sb * 64;
+
+                // int16 is enough: one lane adds 16 products of at most 15 * 128
+                __m128i lo_0 = _mm_setzero_si128();
+                __m128i lo_1 = _mm_setzero_si128();
+                __m128i hi_0 = _mm_setzero_si128();
+                __m128i hi_1 = _mm_setzero_si128();
+
+                for (int k = 0; k < 8; k++, w += 32, q += 4) {
+                    const __m128i w_0  = _mm_loadu_si128((const __m128i *) w);
+                    const __m128i w_1  = _mm_loadu_si128((const __m128i *) (w + 16));
+                    const __m128i q_lo = q4_K_8x4_load_quants(q);
+                    const __m128i q_hi = q4_K_8x4_load_quants(q + 32);
+
+                    lo_0 = _mm_add_epi16(lo_0, _mm_maddubs_epi16(_mm_and_si128(w_0, m4b), q_lo));
+                    lo_1 = _mm_add_epi16(lo_1, _mm_maddubs_epi16(_mm_and_si128(w_1, m4b), q_lo));
+                    hi_0 = _mm_add_epi16(hi_0, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(w_0, 4), m4b), q_hi));
+                    hi_1 = _mm_add_epi16(hi_1, _mm_maddubs_epi16(_mm_and_si128(_mm_srli_epi16(w_1, 4), m4b), q_hi));
+                }
+
+                const __m128i sm_lo     = q4_K_unpack_scales_mins(b->scales + sb * 24);
+                const __m128i sm_hi     = q4_K_unpack_scales_mins(b->scales + sb * 24 + 12);
+                const __m128i scales_lo = _mm_cvtepu8_epi16(sm_lo);
+                const __m128i scales_hi = _mm_cvtepu8_epi16(sm_hi);
+                const __m128i mins_lo   = _mm_unpackhi_epi8(sm_lo, _mm_setzero_si128());
+                const __m128i mins_hi   = _mm_unpackhi_epi8(sm_hi, _mm_setzero_si128());
+
+                sum_0 = _mm_add_epi32(sum_0, _mm_add_epi32(_mm_madd_epi16(lo_0, _mm_unpacklo_epi16(scales_lo, scales_lo)),
+                                                           _mm_madd_epi16(hi_0, _mm_unpacklo_epi16(scales_hi, scales_hi))));
+                sum_1 = _mm_add_epi32(sum_1, _mm_add_epi32(_mm_madd_epi16(lo_1, _mm_unpackhi_epi16(scales_lo, scales_lo)),
+                                                           _mm_madd_epi16(hi_1, _mm_unpackhi_epi16(scales_hi, scales_hi))));
+
+                // sums of the activation quants of the two sub blocks, as (lo, hi) pairs
+                const __m128i bsums = _mm_loadl_epi64((const __m128i *) (a->bsums + sb * 4));
+                const __m128i bsum  = _mm_shuffle_epi32(_mm_hadd_epi16(bsums, bsums), 0);
+                mins_0 = _mm_add_epi32(mins_0, _mm_madd_epi16(_mm_unpacklo_epi16(mins_lo, mins_hi), bsum));
+                mins_1 = _mm_add_epi32(mins_1, _mm_madd_epi16(_mm_unpackhi_epi16(mins_lo, mins_hi), bsum));
+            }
+
+            const __m256 d    = GGML_F32Cx8_LOAD(b->d);
+            const __m256 dmin = GGML_F32Cx8_LOAD(b->dmin);
+            const __m256 sumf = _mm256_sub_ps(_mm256_mul_ps(q4_K_8x4_to_float(sum_0, sum_1), d),
+                                              _mm256_mul_ps(q4_K_8x4_to_float(mins_0, mins_1), dmin));
+            acc = _mm256_add_ps(acc, _mm256_mul_ps(sumf, _mm256_broadcast_ss(&a->d)));
+        }
+
+        _mm256_storeu_ps(s + x * 8, acc);
+    }
+#else
+    ggml_gemv_q4_K_8x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_q4_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX__) && !defined(__AVX2__)
+    const int qk = QK_K;
+    const int nb = n / qk;
+
+    assert (n % qk == 0);
+    assert (nr % 4 == 0);
+    assert (nc % 8 == 0);
+
+    const __m128i m4b = _mm_set1_epi8(0x0F);
+
+    for (int y = 0; y < nr / 4; y++) {
+        const block_q8_Kx4 * a_ptr = (const block_q8_Kx4 *) vy + (y * nb);
+        for (int x = 0; x < nc / 8; x++) {
+            const block_q4_Kx8 * b_ptr = (const block_q4_Kx8 *) vx + (x * nb);
+
+            __m256 acc[4];
+            for (int m = 0; m < 4; m++) {
+                acc[m] = _mm256_setzero_ps();
+            }
+
+            for (int l = 0; l < nb; l++) {
+                const block_q4_Kx8 * b = b_ptr + l;
+                const block_q8_Kx4 * a = a_ptr + l;
+
+                // last index: 0 is columns 0-3, 1 is columns 4-7
+                __m128i scales[8][2];   // [sub block], every scale twice
+                __m128i mins[4][2];     // [sub block pair], (lo, hi) pairs
+                __m128i sum[4][2];      // [row]
+                __m128i sum_mins[4][2]; // [row]
+
+                for (int sb = 0; sb < 4; sb++) {
+                    const __m128i sm_lo     = q4_K_unpack_scales_mins(b->scales + sb * 24);
+                    const __m128i sm_hi     = q4_K_unpack_scales_mins(b->scales + sb * 24 + 12);
+                    const __m128i scales_lo = _mm_cvtepu8_epi16(sm_lo);
+                    const __m128i scales_hi = _mm_cvtepu8_epi16(sm_hi);
+                    const __m128i mins_lo   = _mm_unpackhi_epi8(sm_lo, _mm_setzero_si128());
+                    const __m128i mins_hi   = _mm_unpackhi_epi8(sm_hi, _mm_setzero_si128());
+                    scales[2 * sb][0]     = _mm_unpacklo_epi16(scales_lo, scales_lo);
+                    scales[2 * sb][1]     = _mm_unpackhi_epi16(scales_lo, scales_lo);
+                    scales[2 * sb + 1][0] = _mm_unpacklo_epi16(scales_hi, scales_hi);
+                    scales[2 * sb + 1][1] = _mm_unpackhi_epi16(scales_hi, scales_hi);
+                    mins[sb][0]           = _mm_unpacklo_epi16(mins_lo, mins_hi);
+                    mins[sb][1]           = _mm_unpackhi_epi16(mins_lo, mins_hi);
+                }
+
+                for (int m = 0; m < 4; m++) {
+                    sum_mins[m][0] = _mm_setzero_si128();
+                    sum_mins[m][1] = _mm_setzero_si128();
+                }
+                for (int sb = 0; sb < 4; sb++) {
+                    // sums of the activation quants of the two sub blocks, as (lo, hi) pairs, for the 4 rows
+                    const __m128i bsums = _mm_hadd_epi16(_mm_loadu_si128((const __m128i *) (a->bsums + sb * 16)),
+                                                         _mm_loadu_si128((const __m128i *) (a->bsums + sb * 16 + 8)));
+                    const __m128i bsum[4] = {
+                        _mm_shuffle_epi32(bsums, 0x00),
+                        _mm_shuffle_epi32(bsums, 0x55),
+                        _mm_shuffle_epi32(bsums, 0xAA),
+                        _mm_shuffle_epi32(bsums, 0xFF),
+                    };
+                    for (int m = 0; m < 4; m++) {
+                        sum_mins[m][0] = _mm_add_epi32(sum_mins[m][0], _mm_madd_epi16(mins[sb][0], bsum[m]));
+                        sum_mins[m][1] = _mm_add_epi32(sum_mins[m][1], _mm_madd_epi16(mins[sb][1], bsum[m]));
+                    }
+                }
+
+                for (int h = 0; h < 2; h++) {
+                    __m128i sum_0 = _mm_setzero_si128();
+                    __m128i sum_1 = _mm_setzero_si128();
+                    __m128i sum_2 = _mm_setzero_si128();
+                    __m128i sum_3 = _mm_setzero_si128();
+
+                    // sb is a pair of sub blocks: 32 bytes of weights per column, low nibbles are the first sub block
+                    for (int sb = 0; sb < 4; sb++) {
+                        const uint8_t * w = b->qs + sb * 256 + h * 16;
+                        const int8_t  * q = a->qs + sb * 256;
+
+                        // int16 is enough: one lane adds 16 products of at most 15 * 128
+                        __m128i lo_0 = _mm_setzero_si128();
+                        __m128i lo_1 = _mm_setzero_si128();
+                        __m128i lo_2 = _mm_setzero_si128();
+                        __m128i lo_3 = _mm_setzero_si128();
+                        __m128i hi_0 = _mm_setzero_si128();
+                        __m128i hi_1 = _mm_setzero_si128();
+                        __m128i hi_2 = _mm_setzero_si128();
+                        __m128i hi_3 = _mm_setzero_si128();
+
+                        for (int k = 0; k < 8; k++, w += 32, q += 16) {
+                            const __m128i w_all = _mm_loadu_si128((const __m128i *) w);
+                            const __m128i w_lo  = _mm_and_si128(w_all, m4b);
+                            const __m128i w_hi  = _mm_and_si128(_mm_srli_epi16(w_all, 4), m4b);
+
+                            lo_0 = _mm_add_epi16(lo_0, _mm_maddubs_epi16(w_lo, q4_K_8x4_load_quants(q)));
+                            lo_1 = _mm_add_epi16(lo_1, _mm_maddubs_epi16(w_lo, q4_K_8x4_load_quants(q + 4)));
+                            lo_2 = _mm_add_epi16(lo_2, _mm_maddubs_epi16(w_lo, q4_K_8x4_load_quants(q + 8)));
+                            lo_3 = _mm_add_epi16(lo_3, _mm_maddubs_epi16(w_lo, q4_K_8x4_load_quants(q + 12)));
+                            hi_0 = _mm_add_epi16(hi_0, _mm_maddubs_epi16(w_hi, q4_K_8x4_load_quants(q + 128)));
+                            hi_1 = _mm_add_epi16(hi_1, _mm_maddubs_epi16(w_hi, q4_K_8x4_load_quants(q + 132)));
+                            hi_2 = _mm_add_epi16(hi_2, _mm_maddubs_epi16(w_hi, q4_K_8x4_load_quants(q + 136)));
+                            hi_3 = _mm_add_epi16(hi_3, _mm_maddubs_epi16(w_hi, q4_K_8x4_load_quants(q + 140)));
+                        }
+
+                        const __m128i scales_lo = scales[2 * sb][h];
+                        const __m128i scales_hi = scales[2 * sb + 1][h];
+                        sum_0 = _mm_add_epi32(sum_0, _mm_add_epi32(_mm_madd_epi16(lo_0, scales_lo), _mm_madd_epi16(hi_0, scales_hi)));
+                        sum_1 = _mm_add_epi32(sum_1, _mm_add_epi32(_mm_madd_epi16(lo_1, scales_lo), _mm_madd_epi16(hi_1, scales_hi)));
+                        sum_2 = _mm_add_epi32(sum_2, _mm_add_epi32(_mm_madd_epi16(lo_2, scales_lo), _mm_madd_epi16(hi_2, scales_hi)));
+                        sum_3 = _mm_add_epi32(sum_3, _mm_add_epi32(_mm_madd_epi16(lo_3, scales_lo), _mm_madd_epi16(hi_3, scales_hi)));
+                    }
+
+                    sum[0][h] = sum_0;
+                    sum[1][h] = sum_1;
+                    sum[2][h] = sum_2;
+                    sum[3][h] = sum_3;
+                }
+
+                const __m256 d    = GGML_F32Cx8_LOAD(b->d);
+                const __m256 dmin = GGML_F32Cx8_LOAD(b->dmin);
+                for (int m = 0; m < 4; m++) {
+                    const __m256 sumf = _mm256_sub_ps(_mm256_mul_ps(q4_K_8x4_to_float(sum[m][0], sum[m][1]), d),
+                                                      _mm256_mul_ps(q4_K_8x4_to_float(sum_mins[m][0], sum_mins[m][1]), dmin));
+                    acc[m] = _mm256_add_ps(acc[m], _mm256_mul_ps(sumf, _mm256_broadcast_ss(&a->d[m])));
+                }
+            }
+
+            for (int m = 0; m < 4; m++) {
+                _mm256_storeu_ps(s + (y * 4 + m) * bs + x * 8, acc[m]);
+            }
+        }
+    }
+#else
+    ggml_gemm_q4_K_8x4_q8_K_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+#if defined(__AVX2__) && defined(__AVXVNNI__) && !defined(__AVX512F__)
 // Output tile of 4*nrp rows x 8 columns. The weights of each 64-k step are unpacked once and reused by all rows.
 // vshufps leaves the columns in order 0,1,4,5,2,3,6,7. This permutation is its own inverse, so perm is used for both the column data and the stores.
 template <int nrp>
@@ -2090,8 +2387,8 @@ static void gemm_q4_K_8x8_q8_K_avxvnni_tile(const block_q4_Kx8 * GGML_RESTRICT b
                 rhs[1][2 * c + 1] = _mm256_and_si256(_mm256_srli_epi16(rhs_hi, 4), m4b);
             }
 
-            const __m128i mins_and_scales_0 = q4_K_8x8_unpack_scales_mins(b_ptr[b].scales + 24 * sb);
-            const __m128i mins_and_scales_1 = q4_K_8x8_unpack_scales_mins(b_ptr[b].scales + 24 * sb + 12);
+            const __m128i mins_and_scales_0 = q4_K_unpack_scales_mins(b_ptr[b].scales + 24 * sb);
+            const __m128i mins_and_scales_1 = q4_K_unpack_scales_mins(b_ptr[b].scales + 24 * sb + 12);
             const __m256i scale_0 = _mm256_permutevar8x32_epi32(_mm256_cvtepu8_epi32(mins_and_scales_0), perm);
             const __m256i scale_1 = _mm256_permutevar8x32_epi32(_mm256_cvtepu8_epi32(mins_and_scales_1), perm);
             // Mins of both sub blocks as int16 pairs per column, to multiply with the bsums pairs

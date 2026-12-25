@@ -380,6 +380,72 @@ static ggml_backend_buffer_type_t get_cpu_repack_buft(void) {
     return (bufts && *bufts) ? *bufts : NULL;
 }
 
+// MUL_MAT with the weights in the CPU_REPACK buffer, compared with the vec-only reference on the same weights in a normal buffer.
+// Skipped when the CPU has no repack kernel for the type.
+static void test_repack(ggml_backend_t backend, int64_t M, int64_t N, int64_t K, ggml_type quant_type) {
+    srand(0xBEEF);
+
+    struct ggml_init_params ip = { 16*1024*1024, nullptr, true };
+    struct ggml_context * ctx = ggml_init(ip);
+
+    struct ggml_tensor * src1     = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, N, M);
+    struct ggml_tensor * src0_std = ggml_new_tensor_2d(ctx, quant_type,    N, K);
+    struct ggml_tensor * src0_rep = ggml_new_tensor_2d(ctx, quant_type,    N, K);
+    struct ggml_tensor * dst_std  = ggml_mul_mat(ctx, src0_std, src1);
+    struct ggml_tensor * dst_rep  = ggml_mul_mat(ctx, src0_rep, src1);
+    struct ggml_cgraph * gf_std   = ggml_new_graph(ctx);
+    struct ggml_cgraph * gf_rep   = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf_std, dst_std);
+    ggml_build_forward_expand(gf_rep, dst_rep);
+
+    ggml_backend_buffer_type_t repack_buft = get_cpu_repack_buft();
+    ggml_backend_buffer_t      buf_rep     = repack_buft ? ggml_backend_buft_alloc_buffer(repack_buft, ggml_nbytes(src0_rep)) : NULL;
+    if (buf_rep) {
+        src0_rep->buffer = buf_rep;
+        src0_rep->data   = ggml_backend_buffer_get_base(buf_rep);
+        ggml_backend_buffer_init_tensor(buf_rep, src0_rep);
+    }
+    if (src0_rep->extra == NULL) {
+        printf("SKIP repack %s: no repack kernel on this CPU\n", ggml_type_name(quant_type));
+        ggml_backend_buffer_free(buf_rep);
+        ggml_free(ctx);
+        return;
+    }
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+
+    float * src1_data = gen_rand_f32(M * N);
+    float * src0_data = gen_rand_f32(N * K);
+    fill_tensor(src1,     src1_data, M, N, GGML_TYPE_F32);
+    fill_tensor(src0_std, src0_data, K, N, quant_type);
+    fill_tensor(src0_rep, src0_data, K, N, quant_type);
+
+    float * out_std = (float *) malloc(M * K * sizeof(float));
+    float * out_rep = (float *) malloc(M * K * sizeof(float));
+    cpu_set_use_ref(backend, true);
+    ggml_backend_graph_compute(backend, gf_std);
+    ggml_backend_tensor_get(dst_std, out_std, 0, ggml_nbytes(dst_std));
+    cpu_set_use_ref(backend, false);
+    ggml_backend_graph_compute(backend, gf_rep);
+    ggml_backend_tensor_get(dst_rep, out_rep, 0, ggml_nbytes(dst_rep));
+
+    float max_err, rms_err, scale = 0.0f;
+    compare_f32(out_std, out_rep, M * K, &max_err, &rms_err);
+    for (int64_t i = 0; i < M * K; ++i) {
+        scale = fmaxf(scale, fabsf(out_std[i]));
+    }
+    // a NaN in the output shows up in rms_err only
+    const bool ok = max_err <= 1e-4f * scale + 1e-6f && rms_err <= max_err;
+
+    printf("TEST repack %lldx%lld * %lldx%lld (%s): %s (max_err: %g, rms: %g, scale: %g)\n",
+           (long long)M, (long long)N, (long long)K, (long long)N, ggml_type_name(quant_type), ok ? "PASS" : "FAIL", max_err, rms_err, scale);
+    n_failed += ok ? 0 : 1;
+
+    ggml_backend_buffer_free(buf);
+    ggml_backend_buffer_free(buf_rep);
+    ggml_free(ctx);
+    free(src1_data); free(src0_data); free(out_std); free(out_rep);
+}
+
 struct bench_row {
     const char * name;
     double time_std, time_repack, time_tiled;
@@ -696,6 +762,13 @@ int main(int argc, char ** argv) {
     test_matmul(backend, 256, 512, 256, GGML_TYPE_IQ1_M);
     test_mul_mat_id(backend,  256,  256,   2, 8, 1,  64, GGML_TYPE_Q4_K);  // single block, cne1 = 256
     test_mul_mat_id(backend,  512,  300,   4, 2, 1, 150, GGML_TYPE_IQ2_XXS); // iq type, imatrix quant
+
+    // weights in the CPU_REPACK buffer: every remainder of the src1 row count, as the kernels take 4 rows or 1 row at a time
+    const int64_t repack_rows[] = { 1, 2, 3, 4, 5, 6, 7, 8, 33 };
+    for (int64_t M : repack_rows) {
+        test_repack(backend, M,  256,  8, GGML_TYPE_Q4_K);
+        test_repack(backend, M, 1024, 520, GGML_TYPE_Q4_K); // a chunk has more than one group of 8 rows
+    }
 
     if (run_fuzz) {
         printf("Running fuzz tests.\n");
