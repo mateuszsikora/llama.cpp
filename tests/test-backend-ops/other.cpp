@@ -1804,6 +1804,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     const bool    gate_prescaled;
     const ggml_type type;
     const bool    merged;
+    const int64_t n_hc;
 
     std::string op_desc(ggml_tensor * t) override {
         GGML_UNUSED(t);
@@ -1811,7 +1812,7 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
     }
 
     std::string vars() override {
-        return VARS_TO_STR7(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged);
+        return VARS_TO_STR8(type, n_embd, n_tokens, identity, gated, gate_prescaled, merged, n_hc);
     }
 
     // gated: post = 2*sigmoid(post/hc) if gate_prescaled, else post = 2*sigmoid(post) as qwen4exp builds it now, so backends can fuse the chain
@@ -1823,35 +1824,35 @@ struct test_dsv4_hc_post : public test_dsv4_hc {
         return type == GGML_TYPE_BF16 && gated ? 1e-4 : test_case::max_nmse_err();
     }
 
-    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false)
-        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged) {}
+    test_dsv4_hc_post(int64_t n_embd = 31, int64_t n_tokens = 17, bool identity = false, bool gated = false, bool gate_prescaled = true, ggml_type type = GGML_TYPE_F32, bool merged = false, int64_t n_hc = hc)
+        : n_embd(n_embd), n_tokens(n_tokens), identity(identity), gated(gated), gate_prescaled(gate_prescaled), type(type), merged(merged), n_hc(n_hc) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * x = ggml_new_tensor_2d(ctx, type, n_embd, n_tokens);
         ggml_set_name(x, "x");
 
-        ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, hc, n_tokens);
+        ggml_tensor * residual = ggml_new_tensor_3d(ctx, type, n_embd, n_hc, n_tokens);
         ggml_set_name(residual, "residual");
 
         ggml_tensor * post;
         if (merged) {
-            // the last hc columns of each row of [32 + hc, n_tokens]
-            ggml_tensor * down_inject = ggml_new_tensor_2d(ctx, type, 32 + hc, n_tokens);
+            // the last n_hc columns of each row of [32 + n_hc, n_tokens]
+            ggml_tensor * down_inject = ggml_new_tensor_2d(ctx, type, 32 + n_hc, n_tokens);
             ggml_set_name(down_inject, "post");
-            post = ggml_view_2d(ctx, down_inject, hc, n_tokens, down_inject->nb[1], ggml_row_size(type, 32));
+            post = ggml_view_2d(ctx, down_inject, n_hc, n_tokens, down_inject->nb[1], ggml_row_size(type, 32));
         } else {
-            post = ggml_new_tensor_2d(ctx, type, hc, n_tokens);
+            post = ggml_new_tensor_2d(ctx, type, n_hc, n_tokens);
             ggml_set_name(post, "post");
         }
 
         if (gated) {
-            ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) hc) : post;
+            ggml_tensor * gate_in = gate_prescaled ? ggml_scale(ctx, post, 1.0f / (float) n_hc) : post;
             post = ggml_scale(ctx, ggml_sigmoid(ctx, gate_in), 2.0f);
         }
 
         ggml_tensor * comb = nullptr;
         if (!identity) {
-            comb = ggml_new_tensor_3d(ctx, type, hc, hc, n_tokens);
+            comb = ggml_new_tensor_3d(ctx, type, n_hc, n_hc, n_tokens);
             ggml_set_name(comb, "comb");
         }
 
@@ -4027,6 +4028,12 @@ void add_eval_cases_other(std::vector<std::unique_ptr<test_case>> & test_cases) 
     // the sigmoid -> scale gate chain on a strided post, as qwen4exp builds it
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_F32,  true));
     test_cases.emplace_back(new test_dsv4_hc_post(31, 17, true, true, false, GGML_TYPE_BF16, true));
+    // odd sizes, so that the range of a thread starts inside a row with any thread count but 17
+    for (int64_t n_hc : {3, 5}) {
+        for (bool identity : {false, true}) {
+            test_cases.emplace_back(new test_dsv4_hc_post(31, 17, identity, false, true, GGML_TYPE_F32, false, n_hc));
+        }
+    }
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

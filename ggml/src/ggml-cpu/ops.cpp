@@ -11849,6 +11849,53 @@ static void ggml_compute_forward_dsv4_hc_pre_t(
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
 
+    // F32 with contiguous rows: one vector pass per stream over the part of a token row that this thread owns
+    if constexpr (std::is_same_v<T, float>) {
+#if defined(__AVX__) && !defined(__AVX2__)
+        // the gated form uses the SSE ggml_v_expf and was only measured on x86 with AVX but without AVX2
+        const bool gated_rows = nbw0 == sizeof(float);
+#else
+        const bool gated_rows = false;
+#endif
+        if (!params->use_ref && nbx0 == sizeof(float) && nbd0 == sizeof(float) && (!gated || gated_rows)) {
+            for (int64_t ir = ir0; ir < ir1; ) {
+                const int64_t it  = ir / n_embd;
+                const int64_t i0  = ir % n_embd;
+                const int64_t len = MIN(n_embd - i0, ir1 - ir);
+
+                float * d = (float *) ((char *) dst->data + it*nbd1) + i0;
+                memset(d, 0, len*sizeof(float));
+
+                for (int64_t ih = 0; ih < hc; ++ih) {
+                    const float * xr = (const float *) ((const char *) x->data + ih*nbx1 + it*nbx2) + i0;
+                    if (gated) {
+#if defined(__AVX__) && !defined(__AVX2__)
+                        const float * g = (const float *) ((const char *) weights->data + ih*nbw1 + it*nbw2) + i0;
+                        const __m128 one  = _mm_set1_ps(1.0f);
+                        const __m128 zero = _mm_setzero_ps();
+                        int64_t i = 0;
+                        for (; i + 4 <= len; i += 4) {
+                            const __m128 e = ggml_v_expf(_mm_sub_ps(zero, _mm_loadu_ps(g + i)));
+                            const __m128 v = _mm_div_ps(_mm_loadu_ps(xr + i), _mm_add_ps(one, e));
+                            _mm_storeu_ps(d + i, _mm_add_ps(_mm_loadu_ps(d + i), v));
+                        }
+                        for (; i < len; ++i) {
+                            d[i] += xr[i] / (1.0f + expf(-g[i]));
+                        }
+#endif
+                    } else {
+                        const float wv = *(const float *) ((const char *) weights->data + ih*nbw0 + it*nbw1);
+                        ggml_vec_mad_f32(len, d, xr, wv);
+                    }
+                }
+                ggml_vec_scale_f32(len, d, scale);
+
+                ir += len;
+            }
+            return;
+        }
+    }
+
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0 = ir % n_embd;
         const int64_t it = ir / n_embd;
@@ -11944,6 +11991,41 @@ static void ggml_compute_forward_dsv4_hc_post_t(
     const int64_t dr  = (nr + nth - 1) / nth;
     const int64_t ir0 = dr * ith;
     const int64_t ir1 = MIN(ir0 + dr, nr);
+
+    // F32 with contiguous rows: vector passes over the part of a (token, stream) row that this thread owns
+    if constexpr (std::is_same_v<T, float>) {
+        if (!params->use_ref && nbx0 == sizeof(float) && nbr0 == sizeof(float) && nbd0 == sizeof(float)) {
+            for (int64_t ir = ir0; ir < ir1; ) {
+                const int64_t i0   = ir % n_embd;
+                const int64_t idst = (ir / n_embd) % hc;
+                const int64_t it   = ir / (n_embd * hc);
+                const int64_t len  = MIN(n_embd - i0, ir1 - ir);
+
+                float *       d  = (float *) ((char *) dst->data + idst*nbd1 + it*nbd2) + i0;
+                const float * xr = (const float *) ((const char *) x->data + it*nbx1) + i0;
+                const float   pv = *(const float *) ((const char *) post->data + idst*nbp0 + it*nbp1);
+
+                if (comb) {
+                    for (int64_t i = 0; i < len; ++i) {
+                        d[i] = xr[i] * pv;
+                    }
+                    for (int64_t isrc = 0; isrc < hc; ++isrc) {
+                        const float * rr = (const float *) ((const char *) residual->data + isrc*nbr1 + it*nbr2) + i0;
+                        const float   cv = *(const float *) ((const char *) comb->data + idst*nbc0 + isrc*nbc1 + it*nbc2);
+                        ggml_vec_mad_f32(len, d, rr, cv);
+                    }
+                } else {
+                    const float * rr = (const float *) ((const char *) residual->data + idst*nbr1 + it*nbr2) + i0;
+                    for (int64_t i = 0; i < len; ++i) {
+                        d[i] = rr[i] + xr[i] * pv;
+                    }
+                }
+
+                ir += len;
+            }
+            return;
+        }
+    }
 
     for (int64_t ir = ir0; ir < ir1; ++ir) {
         const int64_t i0     = ir % n_embd;
